@@ -1,0 +1,293 @@
+name: Build Sheng Stage 2 (Compat & Turnip)
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_pc_mode:
+        description: "Set settings.sceneboard.ispcmode=true in staged PC Mode config"
+        type: boolean
+        default: true
+      build_mesa_turnip:
+        description: "Build Mesa Turnip (with KGSL clock floor 45% + semaphore fix)"
+        type: boolean
+        default: true
+      ohos_sdk_url:
+        description: "Optional OpenHarmony Native SDK tarball URL (overrides secrets.OHOS_SDK_URL)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  static-tools:
+    name: Build Static Tools & Validate Runtime
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install cross-compile & validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            python3 python3-pip erofs-utils lz4 zstd
+          pip3 install --user pyelftools
+
+      - name: Validate runtime shell scripts and JSON configs
+        run: |
+          sh -n runtime/compat/graphics/start-graphics-v116.sh
+          sh -n runtime/compat/graphics/start-native-desktop-v116.sh
+          python3 -c "import json; json.load(open('runtime/compat/graphics/init-platform-v116.cfg'))"
+          python3 -c "import json; json.load(open('runtime/compat/graphics/default_settings-pcmode.json'))"
+
+      - name: Build static AArch64 targets (bootstrap, init-entry, pd-mapper)
+        run: |
+          python3 tools/build_current.py \
+            bootstrap init-entry pd-mapper \
+            --out "${{ runner.temp }}/stage2-static"
+
+      - name: Stage HarmonyOS PC runtime overlay
+        env:
+          ENABLE_PC_MODE: ${{ inputs.enable_pc_mode }}
+        run: |
+          out="${{ runner.temp }}/stage2-static/runtime-overlay"
+          mkdir -p "$out"
+          cp runtime/compat/graphics/start-graphics-v116.sh "$out/"
+          cp runtime/compat/graphics/start-native-desktop-v116.sh "$out/"
+          cp runtime/compat/graphics/init-platform-v116.cfg "$out/"
+          python3 - "$out/default_settings-pcmode.json" "$ENABLE_PC_MODE" <<'PY'
+          import json, sys
+          data = json.load(open("runtime/compat/graphics/default_settings-pcmode.json"))
+          enable_pc = sys.argv[2].lower() == "true"
+          for item in data.get("user", []):
+              if item.get("name") == "settings.sceneboard.ispcmode":
+                  item["value"] = "true" if enable_pc else "false"
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Upload static & runtime overlay artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sheng-stage2-static-${{ github.sha }}
+          path: ${{ runner.temp }}/stage2-static
+          retention-days: 7
+
+  ohos-compat:
+    name: Build OHOS Compat Binaries
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      SDK_URL: ${{ inputs.ohos_sdk_url != '' && inputs.ohos_sdk_url || secrets.OHOS_SDK_URL }}
+      DONOR_URL: ${{ secrets.DONOR_LINK_URL }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Check OpenHarmony Native SDK availability
+        id: sdk_check
+        run: |
+          if [ -z "$SDK_URL" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping ohos-compat build: set secrets.OHOS_SDK_URL or workflow input ohos_sdk_url."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build tools
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl git python3 meson ninja-build pkg-config xz-utils unzip
+
+      - name: Download & extract OpenHarmony Native SDK
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          sdk_root="${{ runner.temp }}/ohos-sdk"
+          mkdir -p "$sdk_root"
+          curl --fail --location --retry 3 "$SDK_URL" -o "$sdk_root/sdk.archive"
+          case "$SDK_URL" in
+            *.zip) unzip -q "$sdk_root/sdk.archive" -d "$sdk_root" ;;
+            *) tar -xf "$sdk_root/sdk.archive" -C "$sdk_root" ;;
+          esac
+          clang_path=$(find "$sdk_root" -path '*/llvm/bin/clang' -type f | head -n 1)
+          test -n "$clang_path"
+          native_dir=$(dirname "$(dirname "$(dirname "$clang_path")")")
+          echo "SHENG_SDK=$native_dir" >> "$GITHUB_ENV"
+          echo "SHENG_DEPS=${{ runner.temp }}/sheng-deps" >> "$GITHUB_ENV"
+          echo "SHENG_UPSTREAM=${{ runner.temp }}/sheng-deps/source" >> "$GITHUB_ENV"
+          echo "SHENG_STAGE=${{ runner.temp }}/sheng-deps/stage" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned OpenHarmony upstream headers
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          python3 tools/ci_fetch_upstream.py \
+            --dest "$SHENG_UPSTREAM" \
+            --names \
+              drivers_hdf_core \
+              drivers_interface \
+              drivers_peripheral \
+              commonlibrary_c_utils \
+              communication_ipc \
+              hiviewdfx_hilog \
+              security_huks
+
+      - name: Build SDK-only OHOS compat targets
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          python3 tools/build_current.py \
+            display-wake touch-launcher input-dispatch \
+            tee-unavailable dcm-sw huks-hdi-sw \
+            audio-vdi audio-loader audio-manager audio-hdi audio-launcher audio-check \
+            wifi-category wifi-contract storage-launcher storage-no-tee \
+            native_render_launcher native_brightness_launcher native_bundle_cli \
+            boot-launcher \
+            --default-display-route 2 \
+            --out "${{ runner.temp }}/stage2-ohos"
+
+      - name: Build donor-linked C++ targets (optional, requires secrets.DONOR_LINK_URL)
+        if: steps.sdk_check.outputs.available == 'true' && env.DONOR_URL != ''
+        run: |
+          donor_dir="${{ runner.temp }}/donor-link"
+          mkdir -p "$donor_dir" "$SHENG_STAGE/include/libdrm" "$SHENG_STAGE/lib"
+          curl --fail --location --retry 3 "$DONOR_URL" -o "$donor_dir/donor.tar"
+          tar -xf "$donor_dir/donor.tar" -C "$donor_dir"
+          # Expect donor tarball to provide libc++.so (and optionally libdrm.a + headers)
+          libcxx=$(find "$donor_dir" -name 'libc++.so' -type f | head -n 1)
+          test -n "$libcxx"
+          export SHENG_DONOR_LINK="$(dirname "$libcxx")"
+          python3 tools/build_current.py \
+            allocator display-mode touch codec-omx boot-vulkan surface-post \
+            --default-display-route 2 \
+            --out "${{ runner.temp }}/stage2-ohos-donor"
+
+      - name: Upload OHOS compat artifacts
+        if: steps.sdk_check.outputs.available == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sheng-stage2-ohos-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/stage2-ohos
+            ${{ runner.temp }}/stage2-ohos-donor
+          if-no-files-found: warn
+          retention-days: 7
+
+  mesa-turnip:
+    name: Build Mesa Turnip (Adreno KGSL + Perf Patch)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    if: ${{ inputs.build_mesa_turnip }}
+    env:
+      SDK_URL: ${{ inputs.ohos_sdk_url != '' && inputs.ohos_sdk_url || secrets.OHOS_SDK_URL }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Check OpenHarmony Native SDK availability
+        id: sdk_check
+        run: |
+          if [ -z "$SDK_URL" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping mesa-turnip build: set secrets.OHOS_SDK_URL or workflow input ohos_sdk_url."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Mesa build tools
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl git python3 python3-pip meson ninja-build pkg-config \
+            bison flex glslang-tools xz-utils unzip zlib1g-dev
+          pip3 install --user mako pyyaml
+
+      - name: Download & extract OpenHarmony Native SDK
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          sdk_root="${{ runner.temp }}/ohos-sdk"
+          mkdir -p "$sdk_root"
+          curl --fail --location --retry 3 "$SDK_URL" -o "$sdk_root/sdk.archive"
+          case "$SDK_URL" in
+            *.zip) unzip -q "$sdk_root/sdk.archive" -d "$sdk_root" ;;
+            *) tar -xf "$sdk_root/sdk.archive" -C "$sdk_root" ;;
+          esac
+          clang_path=$(find "$sdk_root" -path '*/llvm/bin/clang' -type f | head -n 1)
+          test -n "$clang_path"
+          native_dir=$(dirname "$(dirname "$(dirname "$clang_path")")")
+          echo "SHENG_SDK=$native_dir" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned Mesa & apply Turnip + KGSL perf patches
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          mesa_parent="${{ runner.temp }}/mesa-src"
+          python3 tools/ci_fetch_upstream.py --dest "$mesa_parent" --names mesa3d
+          python3 compat/graphics/apply_mesa.py --source "$mesa_parent/mesa3d" --profile turnip
+          git -C "$mesa_parent/mesa3d" apply --3way "$PWD/compat/graphics/mesa-turnip-kgsl-perf.patch"
+
+      - name: Configure and compile Turnip (libvulkan_freedreno.so)
+        if: steps.sdk_check.outputs.available == 'true'
+        run: |
+          mesa_dir="${{ runner.temp }}/mesa-src/mesa3d"
+          build_dir="${{ runner.temp }}/mesa-turnip-build"
+          cross_file="${{ runner.temp }}/ohos-aarch64.cross"
+          cat > "$cross_file" <<EOF
+          [binaries]
+          c = ['${SHENG_SDK}/llvm/bin/clang', '--target=aarch64-linux-ohos', '--sysroot=${SHENG_SDK}/sysroot']
+          cpp = ['${SHENG_SDK}/llvm/bin/clang++', '--target=aarch64-linux-ohos', '--sysroot=${SHENG_SDK}/sysroot']
+          ar = '${SHENG_SDK}/llvm/bin/llvm-ar'
+          strip = '${SHENG_SDK}/llvm/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-O2', '-femulated-tls']
+          cpp_args = ['-O2', '-femulated-tls', '-fno-rtti']
+          cpp_rtti = false
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'armv8-a'
+          endian = 'little'
+          EOF
+          meson setup "$build_dir" "$mesa_dir" \
+            --cross-file "$cross_file" \
+            --buildtype=release \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Dshader-cache=enabled \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dshared-glapi=disabled \
+            -Dllvm=disabled \
+            -Dzstd=disabled
+          ninja -C "$build_dir" src/freedreno/vulkan/libvulkan_freedreno.so
+          out="${{ runner.temp }}/stage2-turnip"
+          mkdir -p "$out"
+          cp "$build_dir/src/freedreno/vulkan/libvulkan_freedreno.so" "$out/"
+          "${SHENG_SDK}/llvm/bin/llvm-strip" "$out/libvulkan_freedreno.so"
+          gzip -9 -k "$out/libvulkan_freedreno.so"
+          sha256sum "$out"/libvulkan_freedreno.so* > "$out/SHA256SUMS"
+
+      - name: Upload Mesa Turnip artifacts
+        if: steps.sdk_check.outputs.available == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sheng-stage2-turnip-${{ github.sha }}
+          path: ${{ runner.temp }}/stage2-turnip
+          retention-days: 7

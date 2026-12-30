@@ -59,8 +59,10 @@ void ComputeUbwcLayout32(uint32_t width, uint32_t height, uint32_t &stride, uint
 unsigned BytesPerPixel(uint32_t format)
 {
     switch (format) {
-        case 3: return 2; // PIXEL_FMT_RGB_565
-        case 11: case 12: case 19: case 20: return 4;
+        case 3: case 41: return 2; // PIXEL_FMT_RGB_565, Y16
+        case 40: return 1;         // Y8
+        case 11: case 12: case 19: case 20: case 34: return 4; // 34 = RGBA_1010102
+        case 39: return 8;         // RGBA16F
         default: return 0;
     }
 }
@@ -169,11 +171,10 @@ public:
     int32_t AllocMem(const AllocInfo &info, BufferHandle *&handle) const override
     {
         handle = nullptr;
-        Ace5Log("AllocMem width=%u height=%u format=%u usage=0x%llx expected=%u",
-            info.width, info.height, info.format, (unsigned long long)info.usage, info.expectedSize);
         uint32_t stride; uint64_t size;
         if (!Layout(info.width, info.height, info.usage, info.format, stride, size)) {
-            Ace5Log("AllocMem unsupported layout/usage");
+            Ace5Log("AllocMem unsupported layout/usage w=%u h=%u fmt=%u usage=0x%llx",
+                info.width, info.height, info.format, (unsigned long long)info.usage);
             return UNSUPPORTED;
         }
         if (info.usage & (1ULL << 7)) {
@@ -225,8 +226,6 @@ public:
                 n + 1, info.width, info.height, info.format, stride, (unsigned long long)size,
                 (unsigned long long)h->usage);
         }
-        Ace5Log("AllocMem success fd=%d stride=%u size=%llu", h->fd, stride,
-            (unsigned long long)size);
         return OK;
     }
     void FreeMem(const BufferHandle &handle) const override

@@ -1,0 +1,70 @@
+From Droidmony (drivers/mesa/mesa.patch): KGSL GPU clock floor and unsignaled
+semaphore wait fix for HarmonyOS UI workloads on Adreno.
+
+1. KGSL_CONTEXT_PWR_CONSTRAINT + KGSL_PROP_PWR_CONSTRAINT (45% floor,
+   overridable via /compat/etc/gpu_floor or /vendor/etc/gpu_floor) keeps the
+   GPU from dropping to its lowest clock during bursty UI rendering.
+2. Skip KGSL_SYNCOBJ_STATE_UNSIGNALED in kgsl_syncobj_merge to avoid
+   VK_ERROR_DEVICE_LOST on double-waited window semaphores (e.g. Impeller).
+
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -53,7 +53,8 @@ kgsl_queue_init(struct tu_device *dev, struct tu_queue *queue, int priority)
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+               KGSL_CONTEXT_NO_GMEM_ALLOC |
+-              KGSL_CONTEXT_PREAMBLE,
++              KGSL_CONTEXT_PREAMBLE |
++              KGSL_CONTEXT_PWR_CONSTRAINT,
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+@@ -62,6 +63,38 @@ kgsl_queue_init(struct tu_device *dev, struct tu_queue *queue, int priority)
+ 
+    queue->msm_queue_id = req.drawctxt_id;
+ 
++   /* Keep GPU clock above floor% of max while this context has active work. */
++   unsigned floor = 45;
++   FILE *f = fopen("/compat/etc/gpu_floor", "re");
++   if (!f)
++      f = fopen("/vendor/etc/gpu_floor", "re");
++   if (f) {
++      if (fscanf(f, "%u", &floor) != 1)
++         floor = 45;
++      fclose(f);
++   }
++   if (floor >= KGSL_CONSTRAINT_PWR_PERC_MIN &&
++       floor <= KGSL_CONSTRAINT_PWR_PERC_MAX) {
++      struct kgsl_device_constraint_pwrlevel level = { .level = floor };
++      struct kgsl_device_constraint constraint = {
++         .type = KGSL_CONSTRAINT_PWRLEVEL,
++         .context_id = req.drawctxt_id,
++         .data = &level,
++         .size = sizeof(level),
++      };
++      struct kgsl_device_getproperty prop = {
++         .type = KGSL_PROP_PWR_CONSTRAINT,
++         .value = &constraint,
++         .sizebytes = sizeof(constraint),
++      };
++      if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_SETPROPERTY, &prop))
++         mesa_logw("the GPU's clock floor was refused: %s", strerror(errno));
++   }
++
+    return 0;
+ }
+ 
+@@ -844,11 +877,8 @@ kgsl_syncobj_merge(const struct kgsl_syncobj **syncobjs, uint32_t count)
+       const struct kgsl_syncobj *sync = syncobjs[i];
+       if (sync->state == KGSL_SYNCOBJ_STATE_SIGNALED)
+          continue;
+-      if (sync->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+-         kgsl_syncobj_reset(&ret);
+-         *out = ret;
+-         return VK_SUCCESS;
+-      }
++      if (sync->state == KGSL_SYNCOBJ_STATE_UNSIGNALED)
++         continue;
+ 
+       if (ret.state == KGSL_SYNCOBJ_STATE_SIGNALED) {
+          /* If `ret` wasn't assigned before - just dup the `sync` into it. */

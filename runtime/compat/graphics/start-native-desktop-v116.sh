@@ -243,6 +243,12 @@ done
 $B cp "$R/data/local/tmp/sheng-capture/display0.jpeg" "$R/data/local/tmp/v116-autostart-desktop.jpeg"
 stage=complete
 trace_stage
+# Prioritize UI-critical graphics/input/audio processes over background daemons.
+for proc in render_service composer_host multimodalinput audio_server; do
+ for pid in $($B pidof "$proc" 2>/dev/null || :); do
+  $B renice -n -10 -p "$pid" >/dev/null 2>&1 || :
+ done
+done
 echo AUTOSTART_SERVICES_READY=1
 echo 'DESKTOP_CONTENT_AND_PHYSICAL_DISPLAY_REQUIRE_EXTERNAL_VERIFICATION=1'
 $B cat /proc/uptime
